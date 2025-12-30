@@ -5,6 +5,8 @@ import { RuleEngine } from './rule-engine/RuleEngine';
 import { sampleData } from './sampleData';
 
 const app = express();
+import helmet from 'helmet';
+app.use(helmet());
 app.use(cors());
 app.use(bodyParser.json());
 
@@ -57,7 +59,192 @@ app.post('/api/rules', (req, res) => {
   res.json({ ok: true, rule: r });
 });
 
+// simple login endpoint: POST /api/login { username, password }
+import { UsersRepository } from './repository/UsersRepository';
+import { signToken, verifyToken } from './auth/Auth';
+import bcrypt from 'bcryptjs';
+import rateLimit from 'express-rate-limit';
+
+// rate limiter config for login route
+const loginLimiter = rateLimit({ windowMs: 60 * 1000, max: 6, standardHeaders: true, legacyHeaders: false });
+
+app.post('/api/login', loginLimiter, (req, res) => {
+  const { username, password } = req.body || {};
+  const ur = new UsersRepository();
+  const user = ur.findByUsername(username);
+  if (!user) return res.status(401).json({ error: 'invalid credentials' });
+  const ok = bcrypt.compareSync(password || '', user.password || '');
+  if (!ok) return res.status(401).json({ error: 'invalid credentials' });
+  const token = signToken({ id: user.id, username: user.username });
+  res.json({ token, user: { id: user.id, username: user.username, name: user.name, tags: user.tags } });
+});
+
+// Optionally protect the HTTP /api/run-ks with Bearer token
+app.post('/api/run-ks', (req, res) => {
+  // check Authorization header
+  const auth = req.headers.authorization;
+  let user: any = null;
+  if (auth && auth.startsWith('Bearer ')) {
+    const token = auth.slice('Bearer '.length);
+    const r = verifyToken(token);
+    if (r.ok && (r as any).payload) {
+      const ur = new UsersRepository();
+      user = ur.findById((r as any).payload.id);
+    }
+  }
+
+  const { cart, products } = req.body || { cart: sampleData.cart, products: sampleData.products };
+  const stored = repo.load();
+  const rules = stored.length ? stored : sampleData.rules;
+  const bb = new Blackboard({ user: user || sampleData.user, cart, products, rules });
+
+  const sources = [new DiscountCalculator(), new InventoryChecker(), new PersonalizationEngine()];
+  const results: any = {};
+  for (const s of sources) {
+    results[s.name] = s.execute(bb);
+  }
+  res.json({ results });
+});
+
+// account endpoints: register, me, request-password-reset, reset-password
+import { PasswordResetRepository } from './repository/PasswordResetRepository';
+import crypto from 'crypto';
+
+const prRepo = new PasswordResetRepository();
+
+app.post('/api/register', (req, res) => {
+  const { username, password, name } = req.body || {};
+  if (!username || !password) return res.status(400).json({ error: 'username and password required' });
+  const ur = new UsersRepository();
+  if (ur.findByUsername(username)) return res.status(400).json({ error: 'username exists' });
+  const u = ur.create({ username, password, name });
+  res.json({ ok: true, user: { id: u.id, username: u.username, name: u.name } });
+});
+
+app.get('/api/me', (req, res) => {
+  const auth = req.headers.authorization;
+  if (!auth || !auth.startsWith('Bearer ')) return res.status(401).json({ error: 'unauthenticated' });
+  const token = auth.slice('Bearer '.length);
+  const r = verifyToken(token);
+  if (!r.ok) return res.status(401).json({ error: 'invalid token' });
+  const ur = new UsersRepository();
+  const user = ur.findById((r as any).payload.id);
+  if (!user) return res.status(404).json({ error: 'not found' });
+  res.json({ user: { id: user.id, username: user.username, name: user.name, tags: user.tags } });
+});
+
+app.post('/api/request-password-reset', (req, res) => {
+  const { username } = req.body || {};
+  if (!username) return res.status(400).json({ error: 'username required' });
+  const ur = new UsersRepository();
+  const user = ur.findByUsername(username);
+  if (!user) return res.status(404).json({ error: 'user not found' });
+  // create token and expiry
+  const token = crypto.randomBytes(24).toString('hex');
+  const expiresAt = Date.now() + 1000 * 60 * 60; // 1h
+  prRepo.add({ token, userId: user.id, expiresAt });
+  // In production -> send email. For prototype, we return token (and log it)
+  console.log(`Password reset token for ${username}: ${token}`);
+  res.json({ ok: true, token, message: 'In production this token would be emailed to the user.' });
+});
+
+app.post('/api/reset-password', (req, res) => {
+  const { token, newPassword } = req.body || {};
+  if (!token || !newPassword) return res.status(400).json({ error: 'token and newPassword required' });
+  const t = prRepo.findByToken(token);
+  if (!t || t.expiresAt < Date.now()) return res.status(400).json({ error: 'invalid or expired token' });
+  const ur = new UsersRepository();
+  const bcrypt = require('bcryptjs');
+  const salt = bcrypt.genSaltSync(10);
+  const hash = bcrypt.hashSync(newPassword, salt);
+  const ok = ur.updatePassword(t.userId, hash);
+  if (!ok) return res.status(500).json({ error: 'failed to update password' });
+  prRepo.remove(token);
+  res.json({ ok: true });
+});
+
+// authenticated change password
+app.post('/api/change-password', (req, res) => {
+  const auth = req.headers.authorization;
+  if (!auth || !auth.startsWith('Bearer ')) return res.status(401).json({ error: 'unauthenticated' });
+  const token = auth.slice('Bearer '.length);
+  const r = verifyToken(token);
+  if (!r.ok) return res.status(401).json({ error: 'invalid token' });
+  const { currentPassword, newPassword } = req.body || {};
+  if (!currentPassword || !newPassword) return res.status(400).json({ error: 'currentPassword and newPassword required' });
+  const ur = new UsersRepository();
+  const user = ur.findById((r as any).payload.id);
+  const bcrypt = require('bcryptjs');
+  if (!user) return res.status(404).json({ error: 'not found' });
+  if (!bcrypt.compareSync(currentPassword, user.password)) return res.status(401).json({ error: 'invalid current password' });
+  const salt = bcrypt.genSaltSync(10);
+  const hash = bcrypt.hashSync(newPassword, salt);
+  ur.updatePassword(user.id, hash);
+  res.json({ ok: true });
+});
+
 app.get('/api/health', (_req, res) => res.json({ ok: true }));
 
+import http from 'http';
+import { Server as IOServer } from 'socket.io';
+
 const port = process.env.PORT || 3000;
-app.listen(port, () => console.log(`Backend listening on ${port}`));
+const server = http.createServer(app);
+const io = new IOServer(server, { cors: { origin: '*' } });
+
+// socket auth middleware: expect token in socket.handshake.auth.token
+io.use((socket, next) => {
+  const token = socket.handshake.auth && socket.handshake.auth.token;
+  if (!token) return next(); // allow anonymous sockets but they won't have user room
+  const { verifyToken } = require('./auth/Auth');
+  const r = verifyToken(token);
+  if (!r.ok) return next();
+  // attach user id to socket data and join a per-user room
+  // payload should include user id
+  const payload: any = r.payload;
+  if (payload && payload.id) {
+    socket.data.user = { id: payload.id, username: payload.username };
+    socket.join(`user:${payload.id}`);
+  }
+  next();
+});
+
+io.on('connection', (socket) => {
+  console.log('Socket connected', socket.id, socket.data && socket.data.user ? socket.data.user.id : 'anon');
+
+  socket.on('run-ks', async (payload: any) => {
+    // if socket is authenticated, run for that user; otherwise run for provided payload
+    let user = payload && payload.user ? payload.user : null;
+    if (socket.data && socket.data.user) {
+      const UsersRepository = require('./repository/UsersRepository').UsersRepository;
+      const ur = new UsersRepository();
+      const u = ur.findById(socket.data.user.id);
+      if (u) user = u;
+    }
+
+    const { cart, products } = payload || { cart: sampleData.cart, products: sampleData.products };
+    const stored = repo.load();
+    const rules = stored.length ? stored : sampleData.rules;
+    const bb = new Blackboard({ user: user || sampleData.user, cart, products, rules });
+
+    const sources = [new DiscountCalculator(), new InventoryChecker(), new PersonalizationEngine()];
+    const results: any = {};
+    for (const s of sources) {
+      results[s.name] = s.execute(bb);
+    }
+
+    // send results back only to that user's room if available
+    if (socket.data && socket.data.user) {
+      io.to(`user:${socket.data.user.id}`).emit('ks:results', { results });
+    } else {
+      // anonymous: emit back only to requester
+      socket.emit('ks:results', { results });
+    }
+  });
+
+  socket.on('disconnect', () => {
+    console.log('Socket disconnected', socket.id);
+  });
+});
+
+server.listen(port, () => console.log(`Backend listening on ${port}`));
