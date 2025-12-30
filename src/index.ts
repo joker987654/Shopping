@@ -20,6 +20,9 @@ import { Blackboard } from './blackboard/Blackboard';
 import { DiscountCalculator } from './blackboard/sources/DiscountCalculator';
 import { InventoryChecker } from './blackboard/sources/InventoryChecker';
 import { PersonalizationEngine } from './blackboard/sources/PersonalizationEngine';
+import { Product } from './models/Product';
+import { Cart } from './models/Cart';
+import { Order } from './models/Order';
 
 app.get('/api/blackboard', (_req, res) => {
   const bb = new Blackboard({ user: sampleData.user, cart: sampleData.cart, products: sampleData.products, rules: sampleData.rules });
@@ -51,6 +54,79 @@ app.post('/api/evaluate', (req, res) => {
 
 app.get('/api/rules', (_req, res) => {
   res.json({ rules: repo.load() });
+});
+
+// Product APIs
+app.get('/api/products', async (_req, res) => {
+  const docs = await Product.find({}).lean().exec();
+  res.json({ products: docs.map(d => ({ id: d._id, title: d.title, description: d.description, priceCents: d.priceCents, inventory: d.inventory, tags: d.tags })) });
+});
+
+app.get('/api/products/:id', async (req, res) => {
+  const p = await Product.findById(req.params.id).lean().exec();
+  if (!p) return res.status(404).json({ error: 'not found' });
+  res.json({ product: { id: p._id, title: p.title, description: p.description, priceCents: p.priceCents, inventory: p.inventory, tags: p.tags } });
+});
+
+app.post('/api/products', async (req, res) => {
+  const { title, description, priceCents, inventory = 0, tags = [] } = req.body || {};
+  if (!title || typeof priceCents !== 'number') return res.status(400).json({ error: 'title and priceCents required' });
+  const p = new Product({ title, description, priceCents, inventory, tags });
+  await p.save();
+  res.json({ ok: true, product: { id: p._id, title: p.title } });
+});
+
+// Cart APIs
+app.post('/api/cart/add', async (req, res) => {
+  const { productId, quantity = 1 } = req.body || {};
+  if (!productId) return res.status(400).json({ error: 'productId required' });
+  // for prototype, allow anonymous carts with provided userId or create temp cart
+  const userId = req.body.userId || null;
+  let cart;
+  if (userId) {
+    cart = await Cart.findOne({ userId }).exec();
+    if (!cart) cart = new Cart({ userId, items: [] });
+  } else {
+    cart = new Cart({ userId: null, items: [] });
+  }
+  const existing = cart.items.find((it: any) => it.productId.toString() === productId.toString());
+  if (existing) existing.quantity += quantity; else cart.items.push({ productId, quantity });
+  await cart.save();
+  res.json({ ok: true, cart });
+});
+
+app.get('/api/cart/:userId', async (req, res) => {
+  const cart = await Cart.findOne({ userId: req.params.userId }).populate('items.productId').lean().exec();
+  if (!cart) return res.json({ cart: { items: [] } });
+  res.json({ cart });
+});
+
+// Checkout -> create Order
+app.post('/api/checkout', async (req, res) => {
+  const { userId } = req.body || {};
+  if (!userId) return res.status(400).json({ error: 'userId required' });
+  const cart = await Cart.findOne({ userId }).exec();
+  if (!cart || !cart.items.length) return res.status(400).json({ error: 'cart empty' });
+  // calculate total and create order
+  let total = 0;
+  const items = [] as any[];
+  for (const it of cart.items) {
+    const p = await Product.findById(it.productId).exec();
+    if (!p) return res.status(400).json({ error: 'product not found' });
+    if (p.inventory < it.quantity) return res.status(400).json({ error: `insufficient inventory for ${p.title}` });
+    total += p.priceCents * it.quantity;
+    items.push({ productId: p._id, quantity: it.quantity, priceCents: p.priceCents });
+  }
+  const order = new Order({ userId, totalCents: total, status: 'paid', items });
+  await order.save();
+  // reduce inventory
+  for (const it of cart.items) {
+    await Product.updateOne({ _id: it.productId }, { $inc: { inventory: -it.quantity } }).exec();
+  }
+  // clear cart
+  cart.items = [];
+  await cart.save();
+  res.json({ ok: true, orderId: order._id });
 });
 
 app.post('/api/rules', (req, res) => {
