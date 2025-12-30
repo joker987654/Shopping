@@ -8,7 +8,8 @@
     "test": "vitest --run",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate dev --name init",
-    "prisma:seed": "ts-node ./prisma/seed.ts"
+    "prisma:seed": "ts-node ./prisma/seed.ts",
+    "seed:mongo": "ts-node ./scripts/seed-mongo.ts"
   },
   "dependencies": {
     "body-parser": "^1.20.2",

@@ -60,18 +60,19 @@ app.post('/api/rules', (req, res) => {
 });
 
 // simple login endpoint: POST /api/login { username, password }
-import { UsersRepository } from './repository/UsersRepository';
+import { MongoUsersRepository as UsersRepository } from './repository/MongoUsersRepository';
 import { signToken, verifyToken } from './auth/Auth';
+import { connectDB } from './db/mongoose';
 import bcrypt from 'bcryptjs';
 import rateLimit from 'express-rate-limit';
 
 // rate limiter config for login route
 const loginLimiter = rateLimit({ windowMs: 60 * 1000, max: 6, standardHeaders: true, legacyHeaders: false });
 
-app.post('/api/login', loginLimiter, (req, res) => {
+app.post('/api/login', loginLimiter, async (req, res) => {
   const { username, password } = req.body || {};
   const ur = new UsersRepository();
-  const user = ur.findByUsername(username);
+  const user = await ur.findByUsername(username);
   if (!user) return res.status(401).json({ error: 'invalid credentials' });
   const ok = bcrypt.compareSync(password || '', user.password || '');
   if (!ok) return res.status(401).json({ error: 'invalid credentials' });
@@ -80,7 +81,7 @@ app.post('/api/login', loginLimiter, (req, res) => {
 });
 
 // Optionally protect the HTTP /api/run-ks with Bearer token
-app.post('/api/run-ks', (req, res) => {
+app.post('/api/run-ks', async (req, res) => {
   // check Authorization header
   const auth = req.headers.authorization;
   let user: any = null;
@@ -89,7 +90,7 @@ app.post('/api/run-ks', (req, res) => {
     const r = verifyToken(token);
     if (r.ok && (r as any).payload) {
       const ur = new UsersRepository();
-      user = ur.findById((r as any).payload.id);
+      user = await ur.findById((r as any).payload.id);
     }
   }
 
@@ -112,32 +113,32 @@ import crypto from 'crypto';
 
 const prRepo = new PasswordResetRepository();
 
-app.post('/api/register', (req, res) => {
+app.post('/api/register', async (req, res) => {
   const { username, password, name } = req.body || {};
   if (!username || !password) return res.status(400).json({ error: 'username and password required' });
   const ur = new UsersRepository();
-  if (ur.findByUsername(username)) return res.status(400).json({ error: 'username exists' });
-  const u = ur.create({ username, password, name });
+  if (await ur.findByUsername(username)) return res.status(400).json({ error: 'username exists' });
+  const u = await ur.create({ username, password, name });
   res.json({ ok: true, user: { id: u.id, username: u.username, name: u.name } });
 });
 
-app.get('/api/me', (req, res) => {
+app.get('/api/me', async (req, res) => {
   const auth = req.headers.authorization;
   if (!auth || !auth.startsWith('Bearer ')) return res.status(401).json({ error: 'unauthenticated' });
   const token = auth.slice('Bearer '.length);
   const r = verifyToken(token);
   if (!r.ok) return res.status(401).json({ error: 'invalid token' });
   const ur = new UsersRepository();
-  const user = ur.findById((r as any).payload.id);
+  const user = await ur.findById((r as any).payload.id);
   if (!user) return res.status(404).json({ error: 'not found' });
   res.json({ user: { id: user.id, username: user.username, name: user.name, tags: user.tags } });
 });
 
-app.post('/api/request-password-reset', (req, res) => {
+app.post('/api/request-password-reset', async (req, res) => {
   const { username } = req.body || {};
   if (!username) return res.status(400).json({ error: 'username required' });
   const ur = new UsersRepository();
-  const user = ur.findByUsername(username);
+  const user = await ur.findByUsername(username);
   if (!user) return res.status(404).json({ error: 'user not found' });
   // create token and expiry
   const token = crypto.randomBytes(24).toString('hex');
@@ -148,7 +149,7 @@ app.post('/api/request-password-reset', (req, res) => {
   res.json({ ok: true, token, message: 'In production this token would be emailed to the user.' });
 });
 
-app.post('/api/reset-password', (req, res) => {
+app.post('/api/reset-password', async (req, res) => {
   const { token, newPassword } = req.body || {};
   if (!token || !newPassword) return res.status(400).json({ error: 'token and newPassword required' });
   const t = prRepo.findByToken(token);
@@ -157,14 +158,14 @@ app.post('/api/reset-password', (req, res) => {
   const bcrypt = require('bcryptjs');
   const salt = bcrypt.genSaltSync(10);
   const hash = bcrypt.hashSync(newPassword, salt);
-  const ok = ur.updatePassword(t.userId, hash);
+  const ok = await ur.updatePassword(t.userId, hash);
   if (!ok) return res.status(500).json({ error: 'failed to update password' });
   prRepo.remove(token);
   res.json({ ok: true });
 });
 
 // authenticated change password
-app.post('/api/change-password', (req, res) => {
+app.post('/api/change-password', async (req, res) => {
   const auth = req.headers.authorization;
   if (!auth || !auth.startsWith('Bearer ')) return res.status(401).json({ error: 'unauthenticated' });
   const token = auth.slice('Bearer '.length);
@@ -173,13 +174,13 @@ app.post('/api/change-password', (req, res) => {
   const { currentPassword, newPassword } = req.body || {};
   if (!currentPassword || !newPassword) return res.status(400).json({ error: 'currentPassword and newPassword required' });
   const ur = new UsersRepository();
-  const user = ur.findById((r as any).payload.id);
+  const user = await ur.findById((r as any).payload.id);
   const bcrypt = require('bcryptjs');
   if (!user) return res.status(404).json({ error: 'not found' });
   if (!bcrypt.compareSync(currentPassword, user.password)) return res.status(401).json({ error: 'invalid current password' });
   const salt = bcrypt.genSaltSync(10);
   const hash = bcrypt.hashSync(newPassword, salt);
-  ur.updatePassword(user.id, hash);
+  await ur.updatePassword(user.id, hash);
   res.json({ ok: true });
 });
 
@@ -216,9 +217,8 @@ io.on('connection', (socket) => {
     // if socket is authenticated, run for that user; otherwise run for provided payload
     let user = payload && payload.user ? payload.user : null;
     if (socket.data && socket.data.user) {
-      const UsersRepository = require('./repository/UsersRepository').UsersRepository;
       const ur = new UsersRepository();
-      const u = ur.findById(socket.data.user.id);
+      const u = await ur.findById(socket.data.user.id);
       if (u) user = u;
     }
 
@@ -247,4 +247,10 @@ io.on('connection', (socket) => {
   });
 });
 
-server.listen(port, () => console.log(`Backend listening on ${port}`));
+// connect to DB then start server
+connectDB().then(() => {
+  server.listen(port, () => console.log(`Backend listening on ${port}`));
+}).catch((e) => {
+  console.error('DB connection failed', e);
+  process.exit(1);
+});
